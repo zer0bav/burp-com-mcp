@@ -1,0 +1,16 @@
+{
+  "user_options": {
+    "extender": {
+      "extensions": [
+        {
+          "errors": "ui",
+          "extension_file": "__JAR_PATH__",
+          "extension_type": "java",
+          "loaded": true,
+          "name": "MCP Server",
+          "output": "ui"
+        }
+      ]
+    }
+  }
+}
