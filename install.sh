@@ -38,10 +38,13 @@ INSTALL_DIR="${BURP_MCP_HOME:-$HOME/.burp-mcp-bridge}"
 SRC_DIR="$INSTALL_DIR/mcp-server-src"
 JAR_DEST="$INSTALL_DIR/burp-mcp-all.jar"
 BRIDGE_SRC="$SCRIPT_DIR/bridge"
-BURP_MCP_URL_DEFAULT="http://127.0.0.1:9876/sse"
+BURP_MCP_URL_DEFAULT="http://127.0.0.1:9876/"
 
 OPENCODE_CONFIG="$HOME/.config/opencode/opencode.json"
 BURP_USER_CONFIG="$HOME/.BurpSuite/UserConfigCommunity.json"
+# Garantili yol: Burp'u --user-config-file ile baslatan bagimsiz config + launcher.
+BURP_STANDALONE_CFG="$INSTALL_DIR/burp-user-config.json"
+BURP_LAUNCHER="$INSTALL_DIR/start-burp.sh"
 
 mkdir -p "$INSTALL_DIR"
 
@@ -113,16 +116,34 @@ done
 # --------------------------------------------------------------------------- #
 # 3) JDK 17+ (Burp eklentisini derlemek icin)
 # --------------------------------------------------------------------------- #
-have_jdk() {
+# JDK 17+ gerekli (Burp MCP eklentisi bununla derleniyor). Sadece javac varligina
+# degil, SURUMUNE de bakariz; JDK <17 ise gradle derlemesi kriptik hata verir.
+jdk_major() {
   have javac || return 1
-  return 0
+  # ornek ciktilar: "javac 17.0.10" / "javac 21.0.12" / "javac 1.8.0_392"
+  local v
+  v="$(javac -version 2>&1 | awk '{print $2}')"
+  case "$v" in
+    1.*) echo "${v#1.}" | cut -d. -f1 ;;   # eski surum semasi: 1.8 -> 8
+    *)   echo "$v" | cut -d. -f1 ;;         # yeni sema: 17.x -> 17
+  esac
 }
 
-info "Java (JDK) kontrol ediliyor..."
+have_jdk() {
+  local m
+  m="$(jdk_major)" || return 1
+  [ -n "$m" ] && [ "$m" -ge 17 ] 2>/dev/null
+}
+
+info "Java (JDK 17+) kontrol ediliyor..."
 if have_jdk; then
   ok "JDK mevcut ($(javac -version 2>&1))"
 else
-  warn "JDK bulunamadi, kuruluyor..."
+  if have javac; then
+    warn "Mevcut JDK cok eski (sürüm $(jdk_major); 17+ gerekli), JDK 17 kuruluyor..."
+  else
+    warn "JDK bulunamadi, kuruluyor..."
+  fi
   case "$PM" in
     brew)   brew install --cask temurin || brew install openjdk@17 ;;
     apt)    $SUDO apt-get update -y && $SUDO apt-get install -y openjdk-17-jdk ;;
@@ -133,11 +154,33 @@ else
   esac
   # macOS openjdk@17 kegonly olabilir -> PATH'e ekle
   if [ "$PM" = "brew" ] && ! have_jdk; then
-    for p in /opt/homebrew/opt/openjdk@17/bin /usr/local/opt/openjdk@17/bin; do
+    for p in /opt/homebrew/opt/openjdk@17/bin /usr/local/opt/openjdk@17/bin \
+             /opt/homebrew/opt/temurin/bin /usr/local/opt/temurin/bin; do
       [ -d "$p" ] && export PATH="$p:$PATH"
     done
   fi
-  have_jdk && ok "JDK kuruldu ($(javac -version 2>&1))" || { err "JDK kurulamadi."; exit 1; }
+  # Linux: eski bir javac PATH'te yeni kurulani golgeliyor olabilir; 17+ bir javac
+  # bul, iceren bin'i PATH'in basina al (JAVA_HOME'u da ayarla).
+  if [ "$OS" = "Linux" ] && ! have_jdk; then
+    for base in /usr/lib/jvm /usr/java /opt/java; do
+      [ -d "$base" ] || continue
+      while IFS= read -r jc; do
+        [ -x "$jc" ] || continue
+        maj="$("$jc" -version 2>&1 | awk '{print $2}' | cut -d. -f1)"
+        if [ -n "$maj" ] && [ "$maj" -ge 17 ] 2>/dev/null; then
+          export JAVA_HOME="$(dirname "$(dirname "$jc")")"
+          export PATH="$(dirname "$jc"):$PATH"
+          break 2
+        fi
+      done <<EOF
+$(find "$base" -maxdepth 3 -name javac -type f 2>/dev/null)
+EOF
+    done
+  fi
+  have_jdk && ok "JDK hazir ($(javac -version 2>&1))" || {
+    err "JDK 17+ kurulamadi/bulunamadi. Elle kurun (https://adoptium.net) ve tekrar deneyin."
+    exit 1
+  }
 fi
 
 # --------------------------------------------------------------------------- #
@@ -283,12 +326,80 @@ with open(cfg, "w", encoding="utf-8") as f:
 print("    Burp kullanici config'ine 'MCP Server' eklentisi eklendi.")
 PY
 then
-  ok "Burp otomatik-yukleme ayari yazildi."
+  ok "Burp otomatik-yukleme ayari yazildi (default config)."
   BURP_AUTOLOAD=1
 else
-  warn "Burp config'i yazilamadi; eklentiyi Burp icinden bir kez elle yukleyin (asagida)."
+  warn "Default Burp config'i yazilamadi; launcher yontemi kullanilacak."
   BURP_AUTOLOAD=0
 fi
+
+# --------------------------------------------------------------------------- #
+# 8b) GARANTILI yol: bagimsiz config + Burp'u --user-config-file ile acan launcher
+#     (macOS'ta Burp default config'i otomatik okumadigi icin bu yontem sarttir)
+# --------------------------------------------------------------------------- #
+info "Bagimsiz Burp config'i yaziliyor: $BURP_STANDALONE_CFG"
+JARP="$JAR_DEST" CFG="$BURP_STANDALONE_CFG" py - <<'PY'
+import json, os
+cfg = os.environ["CFG"]; jar = os.environ["JARP"]
+data = {
+    "user_options": {
+        "extender": {
+            "extensions": [{
+                "errors": "ui",
+                "extension_file": jar,
+                "extension_type": "java",
+                "loaded": True,
+                "name": "MCP Server",
+                "output": "ui",
+            }]
+        }
+    }
+}
+with open(cfg, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2); f.write("\n")
+print(f"    yazildi: {cfg}")
+PY
+ok "Bagimsiz config hazir."
+
+info "Burp launcher yaziliyor: $BURP_LAUNCHER"
+cat > "$BURP_LAUNCHER" <<LAUNCHER
+#!/usr/bin/env bash
+# Burp'u MCP eklentisi otomatik yuklu olacak sekilde baslatir.
+set -euo pipefail
+CFG="\${1:-$BURP_STANDALONE_CFG}"
+OS="\$(uname -s)"
+if [ "\$OS" = "Darwin" ]; then
+  APP=""
+  for a in "/Applications/Burp Suite Community Edition.app" \\
+           "/Applications/Burp Suite Professional Edition.app" \\
+           "\$HOME/Applications/Burp Suite Community Edition.app"; do
+    [ -d "\$a" ] && APP="\$a" && break
+  done
+  if [ -z "\$APP" ]; then
+    echo "Burp .app bulunamadi. Once kurun: brew install --cask burp-suite" >&2
+    exit 1
+  fi
+  echo "Burp baslatiliyor: \$APP"
+  echo "  (config: \$CFG)"
+  open -na "\$APP" --args --user-config-file "\$CFG"
+else
+  BURP=""
+  for b in BurpSuiteCommunity BurpSuiteProfessional \\
+           "\$HOME/BurpSuiteCommunity/BurpSuiteCommunity"; do
+    if command -v "\$b" >/dev/null 2>&1; then BURP="\$(command -v "\$b")"; break; fi
+    [ -x "\$b" ] && BURP="\$b" && break
+  done
+  if [ -z "\$BURP" ]; then
+    echo "BurpSuiteCommunity bulunamadi (PATH'te mi?)." >&2
+    exit 1
+  fi
+  echo "Burp baslatiliyor: \$BURP"
+  echo "  (config: \$CFG)"
+  "\$BURP" --user-config-file "\$CFG" &
+fi
+LAUNCHER
+chmod +x "$BURP_LAUNCHER"
+ok "Launcher hazir: $BURP_LAUNCHER"
 
 # --------------------------------------------------------------------------- #
 # 9) Burp Community kurulu mu? (opsiyonel yardim)
@@ -299,6 +410,48 @@ if [ "$OS" = "Darwin" ]; then
 else
   have BurpSuiteCommunity && BURP_PRESENT=1
   [ -d "$HOME/BurpSuiteCommunity" ] && BURP_PRESENT=1
+fi
+
+# --------------------------------------------------------------------------- #
+# 10) Doctor: uctan uca oz-test (olumcul degil)
+#     Kopruyu stdio ile calistirip kac arac gorundugunu raporlar. Burp acikken
+#     "24 Burp araci" gormeli; kapaliyken onbellek/burp_status davranisini gosterir.
+# --------------------------------------------------------------------------- #
+info "Oz-test (doctor) calistiriliyor..."
+DOCTOR_PY="$INSTALL_DIR/doctor.py"
+cat > "$DOCTOR_PY" <<'PY'
+import os, sys, anyio
+from mcp.client.stdio import stdio_client, StdioServerParameters
+from mcp.client.session import ClientSession
+
+async def main():
+    cmd = sys.argv[1]
+    url = os.environ.get("BURP_MCP_URL", "http://127.0.0.1:9876/")
+    params = StdioServerParameters(command=cmd, args=[], env={**os.environ, "BURP_MCP_URL": url})
+    try:
+        async with stdio_client(params) as (r, w):
+            async with ClientSession(r, w) as s:
+                with anyio.fail_after(30):
+                    await s.initialize()
+                    res = await s.list_tools()
+        names = [t.name for t in res.tools]
+        burp = [n for n in names if n != "burp_status"]
+        print(f"TOOLS={len(names)} BURP={len(burp)}")
+        if any(n == "create_repeater_tab" for n in burp):
+            print("REPEATER=ok")
+    except Exception as e:
+        print(f"ERROR={type(e).__name__}: {e}")
+
+anyio.run(main)
+PY
+DOCTOR_OUT="$(BURP_MCP_URL="$BURP_MCP_URL_DEFAULT" py "$DOCTOR_PY" "$BRIDGE_CMD" 2>/dev/null || true)"
+DOCTOR_BURP="$(printf '%s\n' "$DOCTOR_OUT" | sed -n 's/.*BURP=\([0-9]*\).*/\1/p' | head -n1)"
+if [ -n "${DOCTOR_BURP:-}" ] && [ "$DOCTOR_BURP" -gt 0 ] 2>/dev/null; then
+  ok "Doctor: Burp calisiyor, $DOCTOR_BURP arac gorunuyor (+ burp_status)."
+  printf '%s\n' "$DOCTOR_OUT" | grep -q "REPEATER=ok" && ok "Doctor: repeater araci (create_repeater_tab) gorunuyor."
+else
+  warn "Doctor: su an Burp araclari gorunmuyor (Burp muhtemelen kapali)."
+  warn "  Burp'u ac -> kopru araclari OTOMATIK alir ve opencode'a bildirir (yeniden baslatma gerekmez)."
 fi
 
 # --------------------------------------------------------------------------- #
@@ -313,29 +466,30 @@ echo "Kurulanlar:"
 echo "  • Burp MCP eklentisi (jar) : $JAR_DEST"
 echo "  • Python koprusu           : $BRIDGE_CMD"
 echo "  • opencode ayari           : $OPENCODE_CONFIG  (mcp.burp)"
-echo "  • Burp otomatik-yukleme    : $([ "${BURP_AUTOLOAD:-0}" = 1 ] && echo 'yazildi' || echo 'yazilamadi (elle yukleyin)')"
+echo "  • Burp launcher            : $BURP_LAUNCHER"
 echo
-printf '%sSirada tek dogal adim — Burp'\''u bir kez ac:%s\n' "$C_B" "$C_RESET"
+printf '%sBurp'\''u ACMA yontemi (macOS icin bu SART):%s\n' "$C_B" "$C_RESET"
 if [ "$BURP_PRESENT" = 0 ]; then
   if [ "$OS" = "Darwin" ]; then
-    echo "  1) Burp Community kurmak icin:  brew install --cask burp-suite"
+    echo "  0) Once Burp'u kur:  brew install --cask burp-suite"
   else
-    echo "  1) Burp Community indir/kur:  https://portswigger.net/burp/releases/community"
+    echo "  0) Once Burp'u kur:  https://portswigger.net/burp/releases/community"
   fi
-  echo "  2) Burp Suite Community'yi ac."
-else
-  echo "  1) Burp Suite Community'yi ac."
 fi
-if [ "${BURP_AUTOLOAD:-0}" = 1 ]; then
-  echo "  2) 'MCP Server' eklentisi otomatik yuklenir. MCP sekmesine gec ve"
-  echo "     'Enabled' isaretli degilse isaretle (ilk seferde tek tik gerekebilir)."
-else
-  echo "  2) Extensions -> Add -> Java -> $JAR_DEST sec. Sonra MCP sekmesi -> Enabled."
-fi
+echo "  1) Burp'u SU launcher ile ac (eklenti OTOMATIK yuklenir):"
+printf '        %s%s%s\n' "$C_GREEN$C_B" "$BURP_LAUNCHER" "$C_RESET"
+echo "     (Burp'u normal ikonla acarsan macOS'ta eklenti gorunmez! Bu yuzden launcher sart.)"
+echo "  2) MCP sekmesine gec, 'Enabled' isaretli degilse isaretle (ilk seferde tek tik)."
 echo "  3) Dogrula:  curl -N $BURP_MCP_URL_DEFAULT   (SSE akisi gelmeli)"
+echo
+printf '%sBaslatma sirasi ARTIK onemli degil:%s Burp'\''u opencode'\''tan sonra acsan bile\n' "$C_GREEN$C_B" "$C_RESET"
+echo "kopru araclari otomatik alir ve opencode'a bildirir (list_changed + disk onbellek)."
+echo "Onceden bir kez calistiysa, Burp kapaliyken de araclar onbellekten gorunur."
 echo
 printf '%sArtik opencode icinde Burp araclari hazir.%s Test icin:\n' "$C_B" "$C_RESET"
 echo "  • Kopru tekil testi:  BURP_MCP_URL=$BURP_MCP_URL_DEFAULT burp-mcp-bridge"
 echo "  • opencode'u baslat ve bir Burp araci cagir ( or. 'burp_status')."
+echo "  • Sadece 'burp_status' goruyorsan: Burp'u ac, birkac saniye bekle; araclar"
+echo "    otomatik gelir. Gelmezse opencode'da burp MCP'yi reconnect et."
 echo
 warn "Not: PATH'e ~/.local/bin eklendi. Yeni bir terminal/opencode oturumu gerekebilir."

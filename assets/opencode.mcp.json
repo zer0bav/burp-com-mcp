@@ -6,7 +6,7 @@
       "command": ["burp-mcp-bridge"],
       "enabled": true,
       "environment": {
-        "BURP_MCP_URL": "http://127.0.0.1:9876/sse"
+        "BURP_MCP_URL": "http://127.0.0.1:9876/"
       }
     }
   }
